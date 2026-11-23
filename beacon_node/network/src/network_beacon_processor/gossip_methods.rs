@@ -3,7 +3,9 @@ use crate::{
     network_beacon_processor::{InvalidBlockStorage, NetworkBeaconProcessor},
     service::NetworkMessage,
     sync::SyncMessage,
+    waggle_handlers::aggregate::{AggregateOutcome, HeaderRejection},
 };
+use beacon_chain::attestation_verification::HeaderVerifiedAggregate;
 use beacon_chain::block_verification_types::AsBlock;
 use beacon_chain::data_column_verification::{
     GossipDataColumnError, GossipPartialDataColumnError, GossipVerifiedDataColumn,
@@ -54,14 +56,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::hot_cold_store::HotColdDBError;
 use tracing::{Span, debug, error, info, instrument, trace, warn};
 use types::{
-    Attestation, AttestationData, AttestationRef, AttesterSlashing, ColumnIndex, DataColumnSidecar,
-    DataColumnSubnetId, EthSpec, Hash256, IndexedAttestation, LightClientFinalityUpdate,
-    LightClientOptimisticUpdate, PartialDataColumn, PayloadAttestationMessageGloas,
-    ProposerSlashingBase, SignedAggregateAndProof, SignedBeaconBlock, SignedBlsToExecutionChange,
+    AggregateId, Attestation, AttestationData, AttestationProof, AttestationRef, AttesterSlashing,
+    ColumnIndex, DataColumnSidecar, DataColumnSubnetId, EthSpec, Hash256, IndexedAttestation,
+    LightClientFinalityUpdate, LightClientOptimisticUpdate, PartialDataColumn,
+    PayloadAttestationMessageGloas, ProofChunk, ProposerSlashingBase, SignedAggregateAndProof,
+    SignedAggregateHeader, SignedBeaconBlock, SignedBlsToExecutionChange,
     SignedContributionAndProof, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelopeGloas,
     SignedInclusionList, SignedProposerPreferencesGloas, SignedVoluntaryExit, SingleAttestation,
     Slot, SubnetId, SyncCommitteeMessage, SyncSubnetId, block::BlockImportSource, data::CellBitmap,
-    execution::SignedExecutionProofEnvelope,
+    execution::SignedExecutionProofEnvelope, proof_from_chunks,
 };
 
 use beacon_processor::work_reprocessing_queue::QueuedColumnReconstruction;
@@ -754,13 +757,10 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             pq_measurement::global().map(|_| format!("0x{}", hex::encode(&message_id.0)));
         match result {
             Ok(verified_aggregate) => {
-                let aggregate = &verified_aggregate.signed_aggregate;
-                let indexed_attestation = &verified_aggregate.indexed_attestation;
-
                 let pq_gossip_id = verified_aggregate
                     .pq_statement
                     .is_some()
-                    .then(|| message_id.clone());
+                    .then(|| message_id.to_string());
 
                 // If the attestation is still timely, propagate it.
                 self.propagate_attestation_if_timely(
@@ -769,67 +769,13 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     peer_id,
                 );
 
-                // Register the attestation with any monitored validators.
-                self.chain
-                    .validator_monitor
-                    .read()
-                    .register_gossip_aggregated_attestation(
-                        seen_timestamp,
-                        aggregate,
-                        indexed_attestation,
-                        &self.chain.slot_clock,
-                        &self.chain.spec,
-                    );
-
-                metrics::inc_counter(
-                    &metrics::BEACON_PROCESSOR_AGGREGATED_ATTESTATION_VERIFIED_TOTAL,
-                );
-
-                if let Err(e) = self
-                    .chain
-                    .apply_attestation_to_fork_choice(&verified_aggregate)
-                {
-                    match e {
-                        BeaconChainError::ForkChoiceError(ForkChoiceError::InvalidAttestation(
-                            e,
-                        )) => {
-                            debug!(
-                                reason = ?e,
-                                %peer_id,
-                                ?beacon_block_root,
-                                "Aggregate invalid for fork choice"
-                            )
-                        }
-                        e => error!(
-                            reason = ?e,
-                            %peer_id,
-                            ?beacon_block_root,
-                            "Error applying aggregate to fork choice"
-                        ),
-                    }
-                }
-
-                if let Err(e) =
-                    self.chain
-                        .add_gossip_to_block_inclusion_pool(verified_aggregate, || {
-                            pq_gossip_id
-                                .as_ref()
-                                .map_or_else(String::new, ToString::to_string)
-                        })
-                {
-                    if let Some(id) = &measurement_id {
-                        pq_measurement::gossip::pool_error(id);
-                    }
-                    debug!(
-                        reason = ?e,
-                        %peer_id,
-                        ?beacon_block_root,
-                        "Attestation invalid for op pool"
-                    )
-                }
-
-                metrics::inc_counter(
-                    &metrics::BEACON_PROCESSOR_AGGREGATED_ATTESTATION_IMPORTED_TOTAL,
+                self.import_verified_aggregate(
+                    verified_aggregate,
+                    beacon_block_root,
+                    peer_id,
+                    seen_timestamp,
+                    pq_gossip_id,
+                    measurement_id.as_deref(),
                 );
             }
             Err(RejectedAggregate {
@@ -860,6 +806,322 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     seen_timestamp,
                 );
             }
+        }
+    }
+
+    /// Imports an aggregate that passed the checks for propagation: registers it with the
+    /// validator monitor, applies it to fork choice, and adds it to the block inclusion pool.
+    ///
+    /// `pq_gossip_id` identifies a PQ aggregate in the measurement events, and `measurement_id`
+    /// the gossip message whose validation measurement completes if the op pool rejects it.
+    fn import_verified_aggregate(
+        self: &Arc<Self>,
+        verified_aggregate: VerifiedAggregate<T>,
+        beacon_block_root: Hash256,
+        peer_id: PeerId,
+        seen_timestamp: Duration,
+        pq_gossip_id: Option<String>,
+        measurement_id: Option<&str>,
+    ) {
+        let aggregate = &verified_aggregate.signed_aggregate;
+        let indexed_attestation = &verified_aggregate.indexed_attestation;
+
+        // Register the attestation with any monitored validators.
+        self.chain
+            .validator_monitor
+            .read()
+            .register_gossip_aggregated_attestation(
+                seen_timestamp,
+                aggregate,
+                indexed_attestation,
+                &self.chain.slot_clock,
+                &self.chain.spec,
+            );
+
+        metrics::inc_counter(&metrics::BEACON_PROCESSOR_AGGREGATED_ATTESTATION_VERIFIED_TOTAL);
+
+        if let Err(e) = self
+            .chain
+            .apply_attestation_to_fork_choice(&verified_aggregate)
+        {
+            match e {
+                BeaconChainError::ForkChoiceError(ForkChoiceError::InvalidAttestation(e)) => {
+                    debug!(
+                        reason = ?e,
+                        %peer_id,
+                        ?beacon_block_root,
+                        "Aggregate invalid for fork choice"
+                    )
+                }
+                e => error!(
+                    reason = ?e,
+                    %peer_id,
+                    ?beacon_block_root,
+                    "Error applying aggregate to fork choice"
+                ),
+            }
+        }
+
+        if let Err(e) = self
+            .chain
+            .add_gossip_to_block_inclusion_pool(verified_aggregate, || {
+                pq_gossip_id.clone().unwrap_or_default()
+            })
+        {
+            if let Some(id) = measurement_id {
+                pq_measurement::gossip::pool_error(id);
+            }
+            debug!(
+                reason = ?e,
+                %peer_id,
+                ?beacon_block_root,
+                "Attestation invalid for op pool"
+            )
+        }
+
+        metrics::inc_counter(&metrics::BEACON_PROCESSOR_AGGREGATED_ATTESTATION_IMPORTED_TOTAL);
+    }
+
+    /// Checks the header of the PQ aggregate `id`, which `peer_id` sent along with a chunk of the
+    /// proof, and tells the aggregate dissemination service tracking the aggregate the result.
+    pub fn process_pq_aggregate_header(
+        self: Arc<Self>,
+        id: AggregateId,
+        peer_id: PeerId,
+        signed_header: Arc<SignedAggregateHeader<T::EthSpec>>,
+    ) {
+        let result = match self.chain.verify_pq_aggregate_header(&signed_header) {
+            Ok(header) => Ok(Arc::new(header)),
+            Err(error) => {
+                let rejection = match &error {
+                    // We can't tell whether the header is valid.
+                    AttnError::FutureSlot { .. }
+                    | AttnError::PastSlot { .. }
+                    | AttnError::BeaconChainError(_) => HeaderRejection::Ignored,
+                    _ => HeaderRejection::Invalid,
+                };
+                debug!(
+                    ?error,
+                    ?rejection,
+                    %peer_id,
+                    slot = %id.slot,
+                    aggregator_index = id.aggregator_index,
+                    "Header of PQ aggregate did not pass"
+                );
+                Err(rejection)
+            }
+        };
+        if let Err(error) = self
+            .aggregate_dissemination
+            .header_verified(id, peer_id, result)
+        {
+            debug!(?error, slot = %id.slot, "Aggregate dissemination service not told of header");
+        }
+    }
+
+    /// Reassembles the proof of a PQ aggregate from `chunks`, all of its chunks in order, each
+    /// verified against the `proof_chunks_root` of `header`, then checks and imports the
+    /// aggregate, see `process_pq_aggregate`.
+    pub fn process_reassembled_pq_aggregate(
+        self: Arc<Self>,
+        header: Arc<HeaderVerifiedAggregate<T::EthSpec>>,
+        chunks: Vec<Arc<ProofChunk>>,
+        peer_id: PeerId,
+        seen_timestamp: Duration,
+        received_at: Instant,
+    ) {
+        // Fails if the aggregator committed to another split of the proof than the one
+        // specified, which makes the aggregate invalid.
+        let proof = match proof_from_chunks::<T::EthSpec>(chunks.iter().map(|chunk| &chunk.chunk)) {
+            Ok(proof) => proof,
+            Err(error) => {
+                debug!(
+                    ?error,
+                    slot = %header.id().slot,
+                    aggregator_index = header.id().aggregator_index,
+                    "Chunks of PQ aggregate are not the chunks of a proof"
+                );
+                self.report_pq_aggregate_outcome(&header, AggregateOutcome::Invalid);
+                return;
+            }
+        };
+        self.process_pq_aggregate(
+            header,
+            Arc::new(proof),
+            peer_id,
+            ReprocessAllowance::BlockAndPayload,
+            seen_timestamp,
+            Some(received_at),
+        );
+    }
+
+    /// Checks a PQ aggregate whose header passed the checks, now that its proof is complete, as
+    /// the `beacon_aggregate_and_proof` gossip validation did. If it passes:
+    ///
+    /// - Attempt to apply it to fork choice.
+    /// - Attempt to add it to the block inclusion pool.
+    ///
+    /// The aggregate dissemination service tracking the aggregate is told whether it is valid.
+    /// Peers are not penalized for an invalid one: every chunk was committed to by its
+    /// aggregator.
+    pub fn process_pq_aggregate(
+        self: Arc<Self>,
+        header: Arc<HeaderVerifiedAggregate<T::EthSpec>>,
+        proof: Arc<AttestationProof<T::EthSpec>>,
+        peer_id: PeerId,
+        reprocess_allowance: ReprocessAllowance,
+        seen_timestamp: Duration,
+        received_at: Option<Instant>,
+    ) {
+        let id = header.id();
+        let gossip_id = format!("{:?}", id.header_root);
+        let beacon_block_root = header.attestation().data().beacon_block_root;
+
+        let verified = self.chain.verify_pq_aggregate(&header, &proof);
+        let (completed, wall) = validation_stamp();
+        self.chain.record_pq_gossip_validation(
+            PqGossipKind::Aggregate,
+            || gossip_id.clone(),
+            id.slot,
+            received_at,
+            completed,
+            wall,
+            pq_validation_outcome(verified.as_ref().err(), reprocess_allowance),
+        );
+
+        let error = match verified {
+            Ok(verified) => {
+                let (indexed_attestation, pq_statement) = verified.into_verified_parts();
+                self.report_pq_aggregate_outcome(&header, AggregateOutcome::Valid);
+                self.import_verified_aggregate(
+                    VerifiedAggregate {
+                        signed_aggregate: Box::new(header.signed_aggregate().clone()),
+                        indexed_attestation,
+                        pq_statement,
+                    },
+                    beacon_block_root,
+                    peer_id,
+                    seen_timestamp,
+                    Some(gossip_id),
+                    None,
+                );
+                return;
+            }
+            Err(error) => error,
+        };
+
+        // Aggregates that await a block or its payload are checked again once it arrived.
+        let requeue = || -> Box<dyn FnOnce() + Send + Sync> {
+            let (processor, header, proof) = (self.clone(), header.clone(), proof.clone());
+            Box::new(move || {
+                processor.process_pq_aggregate(
+                    header,
+                    proof,
+                    peer_id,
+                    reprocess_allowance.next_requeue(),
+                    seen_timestamp,
+                    received_at,
+                )
+            })
+        };
+        let reprocess = match &error {
+            AttnError::UnknownHeadBlock { beacon_block_root }
+                if reprocess_allowance.allows_block() =>
+            {
+                self.send_sync_message(SyncMessage::UnknownBlockHashFromAttestation(
+                    peer_id,
+                    *beacon_block_root,
+                ));
+                Some(ReprocessQueueMessage::UnknownBlockAggregate(
+                    QueuedAggregate {
+                        beacon_block_root: *beacon_block_root,
+                        process_fn: requeue(),
+                        on_ready: None,
+                    },
+                ))
+            }
+            AttnError::UnknownPayloadEnvelope { beacon_block_root }
+                if reprocess_allowance.allows_payload() =>
+            {
+                self.send_sync_message(SyncMessage::UnknownPayloadEnvelopeFromAttestation(
+                    peer_id,
+                    *beacon_block_root,
+                ));
+                Some(ReprocessQueueMessage::UnknownPayloadAggregate(
+                    QueuedAggregate {
+                        beacon_block_root: *beacon_block_root,
+                        process_fn: requeue(),
+                        on_ready: None,
+                    },
+                ))
+            }
+            _ => None,
+        };
+        if let Some(message) = reprocess {
+            metrics::inc_counter(&metrics::BEACON_PROCESSOR_AGGREGATED_ATTESTATION_REQUEUED_TOTAL);
+            if self
+                .beacon_processor_send
+                .try_send(WorkEvent {
+                    drop_during_sync: false,
+                    work: Work::Reprocess(message),
+                })
+                .is_err()
+            {
+                error!("Failed to send aggregate for re-processing")
+            }
+            return;
+        }
+
+        match &error {
+            // Not to be considered, which says nothing about the aggregate: we have seen one
+            // that covers it or another one of its aggregator, it is too old, or we don't know
+            // the block voted for.
+            AttnError::AttestationSupersetKnown(_)
+            | AttnError::AggregatorAlreadyKnown(_)
+            | AttnError::PriorAttestationKnown { .. }
+            | AttnError::FutureSlot { .. }
+            | AttnError::PastSlot { .. }
+            | AttnError::UnknownHeadBlock { .. }
+            | AttnError::UnknownPayloadEnvelope { .. }
+            | AttnError::HeadBlockFinalized { .. } => {
+                debug!(
+                    ?error,
+                    slot = %id.slot,
+                    aggregator_index = id.aggregator_index,
+                    "Ignoring PQ aggregate"
+                );
+            }
+            // We could not check the aggregate, as when the prover is unavailable.
+            AttnError::BeaconChainError(_) => {
+                error!(
+                    ?error,
+                    slot = %id.slot,
+                    aggregator_index = id.aggregator_index,
+                    "Unable to check PQ aggregate"
+                );
+            }
+            _ => {
+                debug!(
+                    ?error,
+                    slot = %id.slot,
+                    aggregator_index = id.aggregator_index,
+                    "PQ aggregate is invalid"
+                );
+                self.report_pq_aggregate_outcome(&header, AggregateOutcome::Invalid);
+            }
+        }
+    }
+
+    /// Tells the aggregate dissemination service tracking the aggregate of `header` what became
+    /// of the aggregate.
+    fn report_pq_aggregate_outcome(
+        &self,
+        header: &HeaderVerifiedAggregate<T::EthSpec>,
+        outcome: AggregateOutcome,
+    ) {
+        let id = header.id();
+        if let Err(error) = self.aggregate_dissemination.aggregate_verified(id, outcome) {
+            debug!(?error, slot = %id.slot, "Aggregate dissemination service not told of outcome");
         }
     }
 
@@ -2905,6 +3167,15 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
                     PeerAction::LowToleranceError,
                     "attn_selection_proof",
                 );
+            }
+            AttnError::InvalidProofChunksRoot => {
+                /*
+                 * The proof of a PQ aggregate is not the one its header commits to.
+                 *
+                 * This is the fault of the aggregator, and only arises for aggregates whose
+                 * proof was disseminated in chunks, not for gossipsub messages.
+                 */
+                self.propagate_validation_result(message_id, peer_id, MessageAcceptance::Reject);
             }
             AttnError::EmptyAggregationBitfield => {
                 /*

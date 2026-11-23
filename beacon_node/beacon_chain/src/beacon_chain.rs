@@ -2432,7 +2432,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     }
 
     /// Register an SSE event for a successfully verified aggregated attestation.
-    fn register_aggregated_attestation_event(
+    pub(crate) fn register_aggregated_attestation_event(
         &self,
         verified_aggregate: &VerifiedAggregatedAttestation<'_, T>,
     ) {

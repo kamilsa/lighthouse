@@ -280,7 +280,6 @@ pub(crate) fn create_whitelist_filter(
 
         use GossipKind::*;
         add(BeaconBlock);
-        add(BeaconAggregateAndProof);
         add(ProposerSlashing);
         add(AttesterSlashing);
         add(ExecutionPayload);
@@ -290,6 +289,8 @@ pub(crate) fn create_whitelist_filter(
         add(ExecutionProof);
         add(InclusionList);
         if !pq {
+            // PQ aggregates are disseminated over waggle.
+            add(BeaconAggregateAndProof);
             add(VoluntaryExit);
             add(SignedContributionAndProof);
             add(BlsToExecutionChange);

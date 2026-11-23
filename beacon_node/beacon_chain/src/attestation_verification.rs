@@ -72,6 +72,7 @@ pub use batch::{batch_verify_aggregated_attestations, batch_verify_unaggregated_
 pub(crate) use batch::{
     batch_verify_aggregated_attestations_observed, batch_verify_unaggregated_attestations_observed,
 };
+pub use pq::HeaderVerifiedAggregate;
 
 /// Returned when an attestation was not successfully verified. It might not have been verified for
 /// two reasons:
@@ -215,6 +216,14 @@ pub enum Error {
     ///
     /// The peer has sent an invalid message.
     InvalidSignature,
+    /// The proof of a PQ aggregate is not the one its header commits to with
+    /// `proof_chunks_root`.
+    ///
+    /// ## Peer scoring
+    ///
+    /// The aggregator is at fault, not the peers that sent the chunks of the proof: each chunk
+    /// is committed to by the header.
+    InvalidProofChunksRoot,
     /// There is no committee for the slot and committee index of this attestation and the
     /// attestation should not have been produced.
     ///
@@ -867,8 +876,13 @@ impl<'a, T: BeaconChainTypes> VerifiedAggregatedAttestation<'a, T> {
         signed_aggregate: &'a SignedAggregateAndProof<T::EthSpec>,
         chain: &BeaconChain<T>,
     ) -> Result<Self, Error> {
-        if let SignedAggregateAndProof::Pq(aggregate) = signed_aggregate {
-            return Self::verify_pq(signed_aggregate, aggregate, chain);
+        if let SignedAggregateAndProof::Pq(_) = signed_aggregate {
+            // A Pq `SignedAggregateAndProof` is the header of an aggregate, whose proof is
+            // disseminated in chunks: see `BeaconChain::verify_pq_aggregate`.
+            return Err(AttestationError::PqUnsupported(
+                "verification of a Pq aggregate without its proof",
+            )
+            .into());
         }
         let indexed = IndexedAggregatedAttestation::verify(signed_aggregate, chain)?;
         Self::from_indexed(indexed, chain, CheckAttestationSignature::Yes)

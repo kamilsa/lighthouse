@@ -1032,6 +1032,18 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for PqAggregate<E> {
     }
 }
 
+/// A PQ aggregate as a validator client publishes it: the header its aggregator signed, which
+/// commits to the chunks of the proof, and the proof.
+///
+/// The beacon node disseminates the proof in chunks, and the header along with them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode)]
+#[serde(bound = "E: EthSpec")]
+pub struct SignedPqAggregate<E: EthSpec> {
+    pub signed_aggregate_header: SignedAggregateHeader<E>,
+    #[serde(with = "ssz_types::serde_utils::hex_var_list")]
+    pub proof: AttestationProof<E>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InclusionListDuty {
     pub pubkey: PublicKeyBytes,
@@ -2981,6 +2993,48 @@ mod test {
         );
         assert_eq!(
             PqAggregate::from_ssz_bytes(&aggregate.as_ssz_bytes()).unwrap(),
+            aggregate
+        );
+    }
+
+    #[test]
+    fn signed_pq_aggregate_json_and_ssz_round_trip() {
+        let mut committee_bits = types::CommitteeBitsPq::<types::MinimalEthSpec>::default();
+        committee_bits.set(3, true).unwrap();
+        let mut aggregation_bits = ssz::ProgressiveBitList::with_capacity(2);
+        aggregation_bits.set(1, true).unwrap();
+        let aggregate = SignedPqAggregate::<types::MinimalEthSpec> {
+            signed_aggregate_header: SignedAggregateHeader {
+                message: AggregateHeader {
+                    aggregator_index: 5,
+                    aggregate: AttestationPq {
+                        data: types::AttestationData::default(),
+                        aggregation_bits,
+                        committee_bits,
+                    },
+                    proof_chunks_root: Hash256::repeat_byte(7),
+                },
+                signature: XmssSignature::empty(),
+            },
+            proof: vec![0x12, 0x34].try_into().unwrap(),
+        };
+
+        // The header carries the root that commits to the chunks of the proof, not the proof.
+        let json = serde_json::to_value(&aggregate).unwrap();
+        assert_eq!(json["proof"], "0x1234");
+        let message = &json["signed_aggregate_header"]["message"];
+        assert_eq!(message["aggregator_index"], "5");
+        assert_eq!(
+            message["proof_chunks_root"],
+            format!("{:?}", Hash256::repeat_byte(7))
+        );
+        assert!(message.get("proof").is_none());
+        assert_eq!(
+            serde_json::from_value::<SignedPqAggregate<_>>(json).unwrap(),
+            aggregate
+        );
+        assert_eq!(
+            SignedPqAggregate::from_ssz_bytes(&aggregate.as_ssz_bytes()).unwrap(),
             aggregate
         );
     }

@@ -525,7 +525,21 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
     }
 
     /// Returns the `MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ` constant for this specification.
+    ///
+    /// This is the bound of a PQ `SignedAggregateAndProof` carrying its `AttestationProof`, as
+    /// it was broadcast before aggregates were disseminated in chunks. It remains as the bound
+    /// `max_signed_aggregate_header_size` is derived from.
     fn max_signed_aggregate_and_proof_size_pq() -> usize;
+
+    /// Returns the `MAX_SIGNED_AGGREGATE_HEADER_SIZE` constant for this specification: the bound
+    /// of a PQ `SignedAggregateAndProof`, less the proof and its offset, plus the root that
+    /// commits to the chunks of the proof.
+    fn max_signed_aggregate_header_size() -> usize {
+        Self::max_signed_aggregate_and_proof_size_pq()
+            .saturating_sub(Self::max_stark_proof_size())
+            .saturating_sub(ssz::BYTES_PER_LENGTH_OFFSET)
+            .saturating_add(32)
+    }
 
     /// Returns the `MAX_ATTESTER_SLASHING_SIZE_PQ` constant for this specification.
     fn max_attester_slashing_size_pq() -> usize;

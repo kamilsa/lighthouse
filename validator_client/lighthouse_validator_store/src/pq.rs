@@ -30,7 +30,7 @@ use types::{
     AggregateAndProof, AggregateAndProofPq, Attestation, AttestationData, AttestationProof,
     BeaconState, Domain, EthSpec, ForkName, Hash256, SignedAggregateAndProof,
     SignedAggregateAndProofPq, SignedRoot, SingleAttestation, SingleAttestationPq, Slot, VrfProof,
-    XmssPublicKey, XmssSignature,
+    XmssPublicKey, XmssSignature, compute_proof_chunks_root,
 };
 use validator_store::{AttestationToSign, DoppelgangerStatus, ValidatorStore};
 use xmss::{LeafIndex, SUBTREE_LEAVES};
@@ -772,6 +772,13 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
             .ready_chunks(workers)
     }
 
+    /// Signs the `AggregateHeader` of `aggregate`, which holds the root committing to the
+    /// chunks of `proof` in place of the proof. This one signature thus commits to the
+    /// aggregate and to every chunk of its proof.
+    ///
+    /// The header is signed where the `AggregateAndProof` carrying the proof was: under the
+    /// same domain, at the one leaf an aggregator has per slot. Slashing protection therefore
+    /// refuses a second header of the slot with another root, e.g. with another proof.
     pub(super) async fn sign_pq_aggregate(
         &self,
         pubkey: PublicKeyBytes,
@@ -796,10 +803,12 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         let domain = self
             .signing_context(Domain::AggregateAndProof, epoch)
             .domain_hash(&self.spec);
+        let proof_chunks_root = compute_proof_chunks_root::<E>(&proof)
+            .map_err(|error| Error::Middleware(format!("Invalid PQ proof: {error:?}")))?;
         let message = AggregateAndProof::Pq(AggregateAndProofPq {
             aggregator_index,
             aggregate,
-            proof,
+            proof_chunks_root,
         });
         let leaf = pq::slot_leaf_index(slot, pq::LEAF_OFFSET_AGGREGATE_AND_PROOF)
             .map_err(pq_leaf_error)?;

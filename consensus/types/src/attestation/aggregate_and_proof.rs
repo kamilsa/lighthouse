@@ -12,7 +12,6 @@ use crate::{
     },
     core::{ChainSpec, Domain, EthSpec, Hash256, SignedRoot},
     fork::{Fork, ForkName},
-    pq::AttestationProof,
 };
 
 #[superstruct(
@@ -74,11 +73,17 @@ pub struct AggregateAndProof<E: EthSpec> {
     // [Modified in Pq] Removed `selection_proof`: aggregators no longer select themselves.
     #[superstruct(only(Base, Electra, Gloas))]
     pub selection_proof: Signature,
-    /// [New in Pq] A STARK proof of the XMSS signatures of the aggregate.
+    /// [New in Pq] The root committing to the chunks of the `AttestationProof` of the aggregate,
+    /// see `compute_proof_chunks_root`. The proof itself is disseminated in chunks.
+    ///
+    /// This makes the Pq variant the `AggregateHeader` of the leanVM proof broadcast EIP.
     #[superstruct(only(Pq))]
-    #[serde(with = "ssz_types::serde_utils::hex_var_list")]
-    pub proof: AttestationProof<E>,
+    pub proof_chunks_root: Hash256,
 }
+
+/// The message an aggregator signs: its aggregate with a commitment to the chunked proof in
+/// place of the proof.
+pub type AggregateHeader<E> = AggregateAndProofPq<E>;
 
 impl<'a, E: EthSpec> AggregateAndProofRef<'a, E> {
     /// Returns `true` if `validator_pubkey` signed over `self.aggregate.data.slot`.

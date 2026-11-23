@@ -324,6 +324,7 @@ impl TestRig {
             network_globals: globals.clone(),
             invalid_block_storage: InvalidBlockStorage::Disabled,
             executor: harness.runtime.task_executor.clone(),
+            aggregate_dissemination: crate::AggregateDisseminationSenders::disabled(),
         };
 
         let fork_name = chain.spec.fork_name_at_slot::<E>(chain.slot().unwrap());

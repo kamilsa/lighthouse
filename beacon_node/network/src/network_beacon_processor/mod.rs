@@ -1,5 +1,7 @@
 use crate::sync::manager::BlockProcessType;
+use crate::waggle_handlers::aggregate_topics::AggregateDisseminationSenders;
 use crate::{service::NetworkMessage, sync::manager::SyncMessage};
+use beacon_chain::attestation_verification::HeaderVerifiedAggregate;
 use beacon_chain::block_verification_types::{LookupBlock, RangeSyncBlock};
 use beacon_chain::data_column_verification::{
     GossipDataColumnError, KzgVerifiedCustodyDataColumn, observe_gossip_data_column,
@@ -75,6 +77,9 @@ pub struct NetworkBeaconProcessor<T: BeaconChainTypes> {
     pub network_globals: Arc<NetworkGlobals<T::EthSpec>>,
     pub invalid_block_storage: InvalidBlockStorage,
     pub executor: TaskExecutor,
+    /// The senders to the aggregate dissemination services, to tell them what became of the
+    /// headers and aggregates they had checked.
+    pub aggregate_dissemination: AggregateDisseminationSenders<T::EthSpec>,
 }
 
 impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
@@ -245,6 +250,78 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
             }
         }
         result
+    }
+
+    /// Create a new `Work` event to check the header of the PQ aggregate `id`, which `peer_id`
+    /// sent along with a chunk of the proof of the aggregate.
+    ///
+    /// The aggregate dissemination service tracking the aggregate is told the result.
+    pub fn send_pq_aggregate_header(
+        self: &Arc<Self>,
+        id: AggregateId,
+        peer_id: PeerId,
+        signed_header: Arc<SignedAggregateHeader<T::EthSpec>>,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let processor = self.clone();
+        let process_fn = move || processor.process_pq_aggregate_header(id, peer_id, signed_header);
+        self.try_send(BeaconWorkEvent {
+            // The chunks of an aggregate are disseminated whether or not we are synced, as long
+            // as we can check its header.
+            drop_during_sync: false,
+            work: Work::GossipAggregateHeader(Box::new(process_fn)),
+        })
+    }
+
+    /// Create a new `Work` event for a PQ aggregate whose proof is complete: `chunks` are all
+    /// of its chunks, in order, each verified against the `proof_chunks_root` of `header`.
+    ///
+    /// `peer_id` is a peer that sent a chunk, to look up the block voted for if it is unknown.
+    pub fn send_reassembled_pq_aggregate(
+        self: &Arc<Self>,
+        header: Arc<HeaderVerifiedAggregate<T::EthSpec>>,
+        chunks: Vec<Arc<ProofChunk>>,
+        peer_id: PeerId,
+        seen_timestamp: Duration,
+    ) -> Result<(), Error<T::EthSpec>> {
+        let received_at = Instant::now();
+        if let AttestationRef::Pq(attestation) = header.attestation() {
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let header_root = header.header_root();
+            let bytes = chunks.iter().fold(0usize, |bytes, chunk| {
+                bytes.saturating_add(chunk.chunk.len())
+            });
+            self.chain.record_pq_gossip_receive(
+                beacon_chain::PqGossipKind::Aggregate,
+                || format!("{header_root:?}"),
+                &attestation.data,
+                attestation.committee_index(),
+                None,
+                attestation
+                    .aggregation_bits
+                    .iter()
+                    .filter(|bit| *bit)
+                    .count(),
+                bytes,
+                u64::try_from(wall.as_nanos()).unwrap_or(u64::MAX),
+                received_at,
+            );
+        }
+        let processor = self.clone();
+        let process_fn = move || {
+            processor.process_reassembled_pq_aggregate(
+                header,
+                chunks,
+                peer_id,
+                seen_timestamp,
+                received_at,
+            )
+        };
+        self.try_send(BeaconWorkEvent {
+            drop_during_sync: true,
+            work: Work::ReassembledAggregate(Box::new(process_fn)),
+        })
     }
 
     /// Create a new `Work` event for some block.
@@ -1492,7 +1569,7 @@ impl<E: EthSpec> NetworkBeaconProcessor<TestBeaconChainType<E>> {
         (processor, beacon_processor_rx)
     }
 
-    fn null_for_testing_with_network_receiver(
+    pub(crate) fn null_for_testing_with_network_receiver(
         network_globals: Arc<NetworkGlobals<E>>,
         sync_tx: UnboundedSender<SyncMessage<E>>,
         chain: Arc<BeaconChain<TestBeaconChainType<E>>>,
@@ -1518,6 +1595,7 @@ impl<E: EthSpec> NetworkBeaconProcessor<TestBeaconChainType<E>> {
             network_globals,
             invalid_block_storage: InvalidBlockStorage::Disabled,
             executor,
+            aggregate_dissemination: AggregateDisseminationSenders::disabled(),
         };
 
         (network_beacon_processor, beacon_processor_rx, network_rx)

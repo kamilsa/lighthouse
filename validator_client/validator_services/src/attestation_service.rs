@@ -893,6 +893,24 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                     };
                     let measurement = pq_measurement::handoff::encode(&measurement_keys);
                     let measurement_ref = measurement.as_deref();
+                    // A PQ aggregator signs a header that commits to the chunks of the proof.
+                    // The beacon node gets the proof along with it, and disseminates it in
+                    // chunks.
+                    let pq_aggregates = pq_proof.as_ref().map(|proof| {
+                        signed_aggregate_and_proofs
+                            .iter()
+                            .filter_map(|signed_aggregate| match signed_aggregate {
+                                types::SignedAggregateAndProof::Pq(signed_header) => {
+                                    Some(eth2::types::SignedPqAggregate {
+                                        signed_aggregate_header: signed_header.clone(),
+                                        proof: proof.clone(),
+                                    })
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    let pq_aggregates = pq_aggregates.as_deref();
                     match self
                         .beacon_nodes
                         .first_success(|beacon_node| async move {
@@ -900,7 +918,11 @@ impl<S: ValidatorStore + 'static, T: SlotClock + 'static> AttestationService<S, 
                                 &validator_metrics::ATTESTATION_SERVICE_TIMES,
                                 &[validator_metrics::AGGREGATES_HTTP_POST],
                             );
-                            if fork_name.electra_enabled() {
+                            if let Some(pq_aggregates) = pq_aggregates {
+                                beacon_node
+                                    .post_validator_pq_aggregates(pq_aggregates, measurement_ref)
+                                    .await
+                            } else if fork_name.electra_enabled() {
                                 beacon_node
                                     .post_validator_aggregate_and_proof_v2_with_measurement(
                                         signed_aggregate_and_proofs,

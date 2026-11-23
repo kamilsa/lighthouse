@@ -19,7 +19,7 @@ mod subnet_id;
 
 pub use aggregate_and_proof::{
     AggregateAndProof, AggregateAndProofBase, AggregateAndProofElectra, AggregateAndProofGloas,
-    AggregateAndProofPq, AggregateAndProofRef,
+    AggregateAndProofPq, AggregateAndProofRef, AggregateHeader,
 };
 pub use attestation::{
     Attestation, AttestationBase, AttestationElectra, AttestationGloas, AttestationOnDisk,
@@ -49,7 +49,7 @@ pub use shuffling_id::AttestationShufflingId;
 pub use signed_aggregate_and_proof::{
     SignedAggregateAndProof, SignedAggregateAndProofBase, SignedAggregateAndProofElectra,
     SignedAggregateAndProofGloas, SignedAggregateAndProofPq, SignedAggregateAndProofRef,
-    SignedAggregateAndProofRefMut,
+    SignedAggregateAndProofRefMut, SignedAggregateHeader,
 };
 pub use subnet_id::SubnetId;
 

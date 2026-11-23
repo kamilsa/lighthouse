@@ -732,6 +732,124 @@ pub static BEACON_PROCESSOR_REPROCESSING_QUEUE_SENT_OPTIMISTIC_UPDATES: LazyLock
     )
 });
 
+/*
+ * Dissemination of PQ aggregates over waggle (leanVM proof broadcast).
+ */
+pub static AGGREGATE_DISSEMINATION_AGGREGATES_TRACKED: LazyLock<Result<IntCounter>> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "aggregate_dissemination_aggregates_tracked_total",
+            "Count of PQ aggregates we started to track, whether or not we got a header for them",
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_HEADERS: LazyLock<Result<IntCounterVec>> = LazyLock::new(|| {
+    try_create_int_counter_vec(
+        "aggregate_dissemination_headers_total",
+        "Count of headers of PQ aggregates received with a chunk while we held none, by what became of them",
+        &["result"],
+    )
+});
+pub static AGGREGATE_DISSEMINATION_AGGREGATES_COMPLETED: LazyLock<Result<IntCounterVec>> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "aggregate_dissemination_aggregates_completed_total",
+            "Count of tracked PQ aggregates we got every proof chunk of, by whether we published the aggregate or reassembled it from the chunks of peers",
+            &["source"],
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_AGGREGATES_INCOMPLETE: LazyLock<Result<IntCounterVec>> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "aggregate_dissemination_aggregates_incomplete_total",
+            "Count of PQ aggregates whose tracking window ended before we had every proof chunk, by whether we held their header",
+            &["header"],
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_AGGREGATES_VERIFIED: LazyLock<Result<IntCounterVec>> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "aggregate_dissemination_aggregates_verified_total",
+            "Count of reassembled PQ aggregates the beacon processor checked, by outcome",
+            &["outcome"],
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_REASSEMBLY_SECONDS: LazyLock<Result<Histogram>> =
+    LazyLock::new(|| {
+        try_create_histogram_with_buckets(
+            "aggregate_dissemination_reassembly_seconds",
+            "Time from starting to track a PQ aggregate to having every chunk of its proof",
+            Ok(vec![
+                0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0,
+            ]),
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_CHUNKS_RECEIVED: LazyLock<Result<IntCounterVec>> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "aggregate_dissemination_chunks_received_total",
+            "Count of proof chunks received from peers, by what became of them",
+            &["result"],
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_CHUNKS_SENT: LazyLock<Result<IntCounterVec>> =
+    LazyLock::new(|| {
+        try_create_int_counter_vec(
+            "aggregate_dissemination_chunks_sent_total",
+            "Count of proof chunks sent to peers, by whether we pushed them or served a request",
+            &["kind"],
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_HEADERS_SENT: LazyLock<Result<IntCounter>> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "aggregate_dissemination_headers_sent_total",
+            "Count of proof chunks sent to peers along with the signed header of their aggregate",
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_ANNOUNCEMENTS_SENT: LazyLock<Result<IntCounter>> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "aggregate_dissemination_announcements_sent_total",
+            "Count of messages sent to peers that only announce the proof chunks we have",
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_CHUNKS_REQUESTED: LazyLock<Result<IntCounter>> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "aggregate_dissemination_chunks_requested_total",
+            "Count of proof chunks requested from peers, counting every request for a chunk",
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_CHUNK_REQUESTS_RETRIED: LazyLock<Result<IntCounter>> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "aggregate_dissemination_chunk_requests_retried_total",
+            "Count of proof chunks requested again, as the peer asked before did not send them in time",
+        )
+    });
+pub static AGGREGATE_DISSEMINATION_SEND_ERRORS: LazyLock<Result<IntCounterVec>> = LazyLock::new(
+    || {
+        try_create_int_counter_vec(
+            "aggregate_dissemination_send_errors_total",
+            "Count of messages we could not queue for a peer, as its send queue was full or closed, by kind of message",
+            &["kind"],
+        )
+    },
+);
+pub static AGGREGATE_DISSEMINATION_BYTES_SENT: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
+    try_create_int_counter(
+        "aggregate_dissemination_bytes_sent_total",
+        "Bytes of compressed aggregate pieces and of chunk metadata queued for peers",
+    )
+});
+pub static AGGREGATE_DISSEMINATION_BYTES_RECEIVED: LazyLock<Result<IntCounter>> =
+    LazyLock::new(|| {
+        try_create_int_counter(
+            "aggregate_dissemination_bytes_received_total",
+            "Bytes of compressed aggregate pieces and of chunk metadata received from peers",
+        )
+    });
+
 pub fn register_finality_update_error(error: &LightClientFinalityUpdateError) {
     inc_counter_vec(&GOSSIP_FINALITY_UPDATE_ERRORS_PER_TYPE, &[error.as_ref()]);
 }

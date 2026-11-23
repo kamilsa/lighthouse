@@ -40,8 +40,9 @@ fn check_fixtures<E: EthSpec>(fixture_data: &str, state_fixtures: [&[u8]; 2]) {
     check::<AttestationPq<E>>(&fixtures, "Attestation");
     check::<IndexedAttestationPq<E>>(&fixtures, "IndexedAttestation");
     check::<AttesterSlashingPq<E>>(&fixtures, "AttesterSlashing");
-    check::<AggregateAndProofPq<E>>(&fixtures, "AggregateAndProof");
-    check::<SignedAggregateAndProofPq<E>>(&fixtures, "SignedAggregateAndProof");
+    // `AggregateAndProof` and `SignedAggregateAndProof` are not checked: the fixtures hold the
+    // containers of the PQ spec, which carry the proof. Here they are the `AggregateHeader` and
+    // `SignedAggregateHeader` of the leanVM proof broadcast, which carry `proof_chunks_root`.
     check::<SingleAttestationPq>(&fixtures, "SingleAttestation");
     check::<SignedBeaconBlockHeaderPq>(&fixtures, "SignedBeaconBlockHeader");
     check::<ProposerSlashingPq>(&fixtures, "ProposerSlashing");

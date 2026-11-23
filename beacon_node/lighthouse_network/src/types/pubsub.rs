@@ -15,12 +15,12 @@ use types::{
     PartialDataColumnHeader, PartialDataColumnSidecarFulu, PartialDataColumnSidecarGloas,
     PayloadAttestationMessageGloas, PayloadAttestationMessagePq, ProposerSlashingBase,
     ProposerSlashingPq, SignedAggregateAndProof, SignedAggregateAndProofBase,
-    SignedAggregateAndProofElectra, SignedAggregateAndProofGloas, SignedAggregateAndProofPq,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedContributionAndProof,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelopeGloas,
-    SignedExecutionPayloadEnvelopePq, SignedInclusionList, SignedProposerPreferencesGloas,
-    SignedProposerPreferencesPq, SignedVoluntaryExit, SingleAttestation, SubnetId,
-    SyncCommitteeMessage, SyncSubnetId, execution::SignedExecutionProofEnvelope,
+    SignedAggregateAndProofElectra, SignedAggregateAndProofGloas, SignedBeaconBlock,
+    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopePq, SignedInclusionList,
+    SignedProposerPreferencesGloas, SignedProposerPreferencesPq, SignedVoluntaryExit,
+    SingleAttestation, SubnetId, SyncCommitteeMessage, SyncSubnetId,
+    execution::SignedExecutionProofEnvelope,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -233,17 +233,12 @@ impl<E: EthSpec> PubsubMessage<E> {
                                 // Match `Pq` exactly: `Heze` orders after `Pq` but uses the
                                 // Gloas variant.
                                 if fork_name == ForkName::Pq {
-                                    if data.len() > E::max_signed_aggregate_and_proof_size_pq() {
-                                        return Err(format!(
-                                            "SignedAggregateAndProof size {} exceeds MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ {}",
-                                            data.len(),
-                                            E::max_signed_aggregate_and_proof_size_pq()
-                                        ));
-                                    }
-                                    SignedAggregateAndProof::Pq(
-                                        SignedAggregateAndProofPq::from_ssz_bytes(data)
-                                            .map_err(|e| format!("{:?}", e))?,
-                                    )
+                                    // PQ aggregates are disseminated over waggle, in chunks.
+                                    // The gossipsub topic doesn't exist in the PQ fork.
+                                    return Err(
+                                        "beacon_aggregate_and_proof is not a gossipsub topic of the PQ fork"
+                                            .to_string(),
+                                    );
                                 } else if fork_name.gloas_enabled() {
                                     if data.len() > E::max_signed_aggregate_and_proof_size() {
                                         return Err(format!(

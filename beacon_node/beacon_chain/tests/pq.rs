@@ -393,56 +393,128 @@ fn check_pq_gossip(
     let proof = ReferenceBackend
         .prove(&[statement], &[vec![single.signature]])
         .unwrap();
-    let aggregate = AggregateAndProofPq {
+    let proof: AttestationProof<E> = proof.into_bytes().try_into().unwrap();
+    // The aggregator signs a header that commits to the chunks of the proof.
+    let header = AggregateHeader {
         aggregator_index: index as u64,
         aggregate: attestation,
-        proof: proof.into_bytes().try_into().unwrap(),
+        proof_chunks_root: compute_proof_chunks_root::<E>(&proof).unwrap(),
     };
-    let proposer_domain = harness.spec.get_domain(
+    let aggregate_domain = harness.spec.get_domain(
         state.current_epoch(),
         Domain::AggregateAndProof,
         &state.fork(),
         state.genesis_validators_root(),
     );
     let leaf = pq::slot_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
-    let sign = |message: AggregateAndProofPq<E>, validator: usize, leaf: u64| {
-        let root = message.tree_hash_root().signing_root(proposer_domain);
-        SignedAggregateAndProof::Pq(SignedAggregateAndProofPq {
+    let sign = |message: AggregateHeader<E>, validator: usize, leaf: u64| {
+        let root = message.tree_hash_root().signing_root(aggregate_domain);
+        SignedAggregateHeader {
             message,
             signature: harness.sign_pq_test_message(validator, leaf, root),
-        })
+        }
     };
-    let mut bad_committee = aggregate.clone();
+
+    // The checks made when the header is received, without the proof.
+    let mut bad_committee = header.clone();
     bad_committee.aggregate.committee_bits.set(1, true).unwrap();
     assert!(matches!(
-        chain.verify_aggregated_attestation_for_gossip(&sign(bad_committee, index, leaf)),
+        chain.verify_pq_aggregate_header(&sign(bad_committee, index, leaf)),
         Err(Error::NotExactlyOneCommitteeBitSet(2))
     ));
     let outsider = (0..state.validators().len())
         .find(|candidate| !committee.committee.contains(candidate))
         .unwrap();
-    let mut bad_aggregator = aggregate.clone();
+    let mut bad_aggregator = header.clone();
     bad_aggregator.aggregator_index = outsider as u64;
     assert!(matches!(
-        chain.verify_aggregated_attestation_for_gossip(&sign(bad_aggregator, outsider, leaf)),
+        chain.verify_pq_aggregate_header(&sign(bad_aggregator, outsider, leaf)),
         Err(Error::AggregatorNotInCommittee { .. })
     ));
     assert!(matches!(
-        chain.verify_aggregated_attestation_for_gossip(&sign(aggregate.clone(), index, leaf + 1)),
+        chain.verify_pq_aggregate_header(&sign(header.clone(), index, leaf + 1)),
         Err(Error::InvalidSignature)
     ));
-    let mut bad_proof = aggregate.clone();
-    bad_proof.proof[0] ^= 1;
+    let mut no_attesters = header.clone();
+    no_attesters
+        .aggregate
+        .aggregation_bits
+        .set(0, false)
+        .unwrap();
     assert!(matches!(
-        chain.verify_aggregated_attestation_for_gossip(&sign(bad_proof, index, leaf)),
+        chain.verify_pq_aggregate_header(&sign(no_attesters, index, leaf)),
+        Err(Error::EmptyAggregationBitfield)
+    ));
+    // Only the aggregators of the slot can have signed a header of it.
+    let aggregators = chain.pq_aggregators_at_slot(slot).unwrap();
+    assert!(aggregators.contains(&(index as u64)));
+    assert!(!aggregators.contains(&(outsider as u64)));
+
+    let signed_header = sign(header.clone(), index, leaf);
+    let verified_header = chain.verify_pq_aggregate_header(&signed_header).unwrap();
+    assert_eq!(
+        verified_header.id(),
+        AggregateId {
+            slot,
+            aggregator_index: index as u64,
+            header_root: header.tree_hash_root(),
+        }
+    );
+    assert_eq!(
+        verified_header.proof_chunks_root(),
+        header.proof_chunks_root
+    );
+    // A header alone is no aggregate: the proof is needed to verify it.
+    assert!(
+        chain
+            .verify_aggregated_attestation_for_gossip(&SignedAggregateAndProof::Pq(
+                signed_header.clone()
+            ))
+            .is_err()
+    );
+
+    // The checks made once the proof is complete. A proof the header doesn't commit to:
+    let mut bad_proof = proof.clone();
+    bad_proof[0] ^= 1;
+    assert!(matches!(
+        chain.verify_pq_aggregate(&verified_header, &bad_proof),
+        Err(Error::InvalidProofChunksRoot)
+    ));
+    // A header that commits to a proof which doesn't verify passes, as the proof is not known
+    // when the header is checked. The aggregate is invalid once the proof is complete.
+    let mut bad_header = header.clone();
+    bad_header.proof_chunks_root = compute_proof_chunks_root::<E>(&bad_proof).unwrap();
+    let bad_header = chain
+        .verify_pq_aggregate_header(&sign(bad_header, index, leaf))
+        .unwrap();
+    assert!(matches!(
+        chain.verify_pq_aggregate(&bad_header, &bad_proof),
         Err(Error::InvalidSignature)
     ));
-    let aggregate = sign(aggregate, index, leaf);
+
+    // The proof is disseminated in chunks, each verifiable against the header, which
+    // reassemble to it.
+    let (chunks, proof_chunks_root) = ProofChunk::build_proof_chunks::<E>(&proof).unwrap();
+    assert_eq!(proof_chunks_root, verified_header.proof_chunks_root());
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.verify_inclusion_proof(proof_chunks_root))
+    );
+    let reassembled = proof_from_chunks::<E>(chunks.iter().map(|chunk| &chunk.chunk)).unwrap();
+    assert_eq!(reassembled, proof);
+
+    // Invalid aggregates were not observed, so the valid one of the aggregator still passes.
     let verified = chain
-        .verify_aggregated_attestation_for_gossip(&aggregate)
+        .verify_pq_aggregate(&verified_header, &reassembled)
         .unwrap();
     chain.add_to_block_inclusion_pool(verified).unwrap();
     assert_eq!(chain.op_pool.pq_attestation_candidates(slot).len(), 1);
+    // Another aggregate of the aggregator is ignored from now on.
+    assert!(matches!(
+        chain.verify_pq_aggregate(&verified_header, &reassembled),
+        Err(Error::AttestationSupersetKnown(_) | Error::AggregatorAlreadyKnown(_))
+    ));
 }
 
 async fn assert_mock_engine_pq_requests(

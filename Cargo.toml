@@ -113,7 +113,7 @@ alloy-rpc-types-eth = { version = "1", default-features = false, features = ["se
 alloy-signer-local = { version = "1", default-features = false }
 anyhow = "1"
 arbitrary = { version = "1", features = ["derive"] }
-async-channel = "1.9.0"
+async-channel = "2.5.0"
 axum = "0.8"
 axum_utils = { path = "common/axum_utils" }
 base64 = "0.22"
@@ -283,6 +283,7 @@ validator_metrics = { path = "validator_client/validator_metrics" }
 validator_services = { path = "validator_client/validator_services" }
 validator_store = { path = "validator_client/validator_store" }
 validator_test_rig = { path = "testing/validator_test_rig" }
+waggle = { git = "https://github.com/dknopik/waggle", rev = "f437548aae1ff89f64209ef06b3b451e12de7ee8" }
 warp = { version = "0.4", default-features = false, features = ["server"] }
 warp_utils = { path = "common/warp_utils" }
 webpki-roots = "1"
@@ -322,3 +323,9 @@ tree_hash = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf124
 tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
 # Temporary patch until the axum migration is complete
 warp = { git = "https://github.com/macladson/warp", rev = "6f5f21beab6a240e59470caaab56afd46d46b709" }
+
+# waggle depends on sigp/rust-libp2p; build it against the libp2p revision of the workspace so
+# that its behaviour implements the same `NetworkBehaviour` trait.
+[patch."https://github.com/sigp/rust-libp2p"]
+libp2p = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "5f32482bf2ac5519f3def8f92af1c567c26fefdc" }
+prost-codec = { git = "https://github.com/ethDreamer/rust-libp2p", rev = "5f32482bf2ac5519f3def8f92af1c567c26fefdc" }

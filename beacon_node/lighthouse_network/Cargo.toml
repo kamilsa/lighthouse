@@ -11,6 +11,7 @@ spec-minimal = ["types/spec-minimal"]
 [dependencies]
 alloy-primitives = { workspace = true }
 alloy-rlp = { workspace = true }
+async-channel = { workspace = true }
 bls = { workspace = true }
 bytes = { workspace = true }
 delay_map = { workspace = true }
@@ -56,6 +57,7 @@ tracing-subscriber = { workspace = true }
 typenum = { workspace = true }
 types = { workspace = true }
 unsigned-varint = { version = "0.8", features = ["codec"] }
+waggle = { workspace = true }
 
 [dev-dependencies]
 async-channel = { workspace = true }

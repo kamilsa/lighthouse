@@ -303,6 +303,8 @@ pub struct BeaconProcessorQueueLengths {
     gossip_block_queue: usize,
     gossip_data_column_queue: usize,
     gossip_partial_data_column_queue: usize,
+    gossip_aggregate_header_queue: usize,
+    reassembled_aggregate_queue: usize,
     delayed_block_queue: usize,
     delayed_envelope_queue: usize,
     status_queue: usize,
@@ -385,6 +387,8 @@ impl BeaconProcessorQueueLengths {
             gossip_block_queue: 1024,
             gossip_data_column_queue: 1024,
             gossip_partial_data_column_queue: 1024,
+            gossip_aggregate_header_queue: 1024,
+            reassembled_aggregate_queue: 1024,
             delayed_block_queue: 1024,
             delayed_envelope_queue: 1024,
             status_queue: 1024,
@@ -447,6 +451,8 @@ pub struct WorkQueues<E: EthSpec> {
     pub gossip_block_queue: PeerWorkQueue<Work<E>>,
     pub gossip_data_column_queue: FifoQueue<Work<E>>,
     pub gossip_partial_data_column_queue: FifoQueue<Work<E>>,
+    pub gossip_aggregate_header_queue: FifoQueue<Work<E>>,
+    pub reassembled_aggregate_queue: FifoQueue<Work<E>>,
     pub delayed_block_queue: FifoQueue<Work<E>>,
     pub delayed_envelope_queue: FifoQueue<Work<E>>,
     pub status_queue: FifoQueue<Work<E>>,
@@ -531,6 +537,9 @@ impl<E: EthSpec> WorkQueues<E> {
         let gossip_data_column_queue = FifoQueue::new(queue_lengths.gossip_data_column_queue);
         let gossip_partial_data_column_queue =
             FifoQueue::new(queue_lengths.gossip_partial_data_column_queue);
+        let gossip_aggregate_header_queue =
+            FifoQueue::new(queue_lengths.gossip_aggregate_header_queue);
+        let reassembled_aggregate_queue = FifoQueue::new(queue_lengths.reassembled_aggregate_queue);
         let delayed_block_queue = FifoQueue::new(queue_lengths.delayed_block_queue);
         let delayed_envelope_queue = FifoQueue::new(queue_lengths.delayed_envelope_queue);
 
@@ -602,6 +611,8 @@ impl<E: EthSpec> WorkQueues<E> {
             gossip_block_queue,
             gossip_data_column_queue,
             gossip_partial_data_column_queue,
+            gossip_aggregate_header_queue,
+            reassembled_aggregate_queue,
             delayed_block_queue,
             delayed_envelope_queue,
             status_queue,

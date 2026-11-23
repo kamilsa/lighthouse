@@ -7,6 +7,7 @@ use crate::{
     },
     service::NetworkMessage,
     sync::manager::BlockProcessType,
+    waggle_handlers::aggregate_topics::AggregateDisseminationSenders,
 };
 use beacon_chain::block_verification_types::LookupBlock;
 use beacon_chain::custody_context::NodeCustodyType;
@@ -351,6 +352,7 @@ impl TestRig {
             network_globals: network_globals.clone(),
             invalid_block_storage: InvalidBlockStorage::Disabled,
             executor: executor.clone(),
+            aggregate_dissemination: AggregateDisseminationSenders::disabled(),
         };
         let network_beacon_processor = Arc::new(network_beacon_processor);
 
@@ -538,6 +540,7 @@ impl TestRig {
             network_globals: self.network_beacon_processor.network_globals.clone(),
             invalid_block_storage: InvalidBlockStorage::Disabled,
             executor: self.network_beacon_processor.executor.clone(),
+            aggregate_dissemination: AggregateDisseminationSenders::disabled(),
         });
         (processor, beacon_processor_rx)
     }
@@ -1760,16 +1763,24 @@ async fn aggregate_attestation_to_unknown_block(import_method: BlockImportMethod
     );
 }
 
+/// PQ aggregates are checked in two steps: the header when it arrives with the first chunk of
+/// the proof, and the aggregate once the proof is reassembled from its chunks. The aggregate
+/// dissemination service is told the result of both.
 #[cfg(feature = "spec-minimal")]
 #[tokio::test]
-async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
-    use super::gossip_methods::ReprocessAllowance;
+async fn verified_pq_aggregates_reach_proposal_pool() {
+    use crate::waggle_handlers::aggregate::{
+        AggregateDisseminationMessage, AggregateOutcome, HeaderRejection,
+    };
+    use crate::waggle_handlers::aggregate_topics::AggregateDisseminationReceivers;
     use pq_prover::{ProverBackend, ReferenceBackend};
     use state_processing::pq::{self, LEAF_OFFSET_AGGREGATE_AND_PROOF};
     use std::borrow::Cow;
+    use std::time::Instant;
     use tree_hash::TreeHash;
     use types::{
-        AggregateAndProofPq, Attestation, ForkName, MinimalEthSpec, SignedAggregateAndProofPq,
+        AggregateHeader, AggregateId, Attestation, AttestationProof, ForkContext, ForkName,
+        MinimalEthSpec, ProofChunk, SignedAggregateHeader, compute_proof_chunks_root,
     };
 
     type PqSpec = MinimalEthSpec;
@@ -1786,18 +1797,33 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
         spec.clone(),
     ));
     let (sync_tx, _sync_rx) = mpsc::unbounded_channel();
-    let (processor, mut work_rx, mut network_rx) =
+    let (mut processor, mut work_rx, mut network_rx) =
         NetworkBeaconProcessor::null_for_testing_with_network_receiver(
             network_globals,
             sync_tx,
             harness.chain.clone(),
             harness.runtime.task_executor.clone(),
         );
+    // What the aggregate dissemination service of the topic would be told.
+    let fork_context =
+        ForkContext::new::<PqSpec>(Slot::new(0), harness.chain.genesis_validators_root, &spec);
+    let fork_digest = fork_context.context_bytes(Epoch::new(0));
+    let (senders, mut service_rx) = AggregateDisseminationSenders::new(&fork_context);
+    processor.aggregate_dissemination = senders;
     let processor = Arc::new(processor);
     let mut state = harness.get_current_state();
     let peer = junk_peer_id();
+    let chunks_of = |proof: &AttestationProof<PqSpec>| {
+        ProofChunk::build_proof_chunks::<PqSpec>(proof)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(Arc::new)
+            .collect::<Vec<_>>()
+    };
 
-    // Exercise the individual and batch conversions, then the actual reprocessing callback.
+    // Exercise the checks of the header and of the reassembled aggregate, then the actual
+    // reprocessing callback.
     for slot in (1..=3).map(Slot::new) {
         harness.set_current_slot(slot);
         let (block, next_state) = harness.make_pq_block(state, slot, &[]).await;
@@ -1827,13 +1853,16 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
             statement.leaf_index,
             Hash256::from(statement.message),
         );
-        let proof = ReferenceBackend
+        let proof: AttestationProof<PqSpec> = ReferenceBackend
             .prove(std::slice::from_ref(&statement), &[vec![signature]])
+            .unwrap()
+            .into_bytes()
+            .try_into()
             .unwrap();
-        let aggregate = AggregateAndProofPq {
+        let header = AggregateHeader {
             aggregator_index: validator as u64,
             aggregate: attestation,
-            proof: proof.into_bytes().try_into().unwrap(),
+            proof_chunks_root: compute_proof_chunks_root::<PqSpec>(&proof).unwrap(),
         };
         let domain = spec.get_domain(
             state.current_epoch(),
@@ -1842,18 +1871,39 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
             state.genesis_validators_root(),
         );
         let leaf = pq::slot_leaf_index(slot, LEAF_OFFSET_AGGREGATE_AND_PROOF).unwrap();
-        let sign = |message: AggregateAndProofPq<PqSpec>| {
+        let sign = |message: AggregateHeader<PqSpec>, leaf: u64| {
             let signature = harness.sign_pq_test_message(
                 validator,
                 leaf,
                 message.tree_hash_root().signing_root(domain),
             );
-            Box::new(SignedAggregateAndProof::Pq(SignedAggregateAndProofPq {
-                message,
-                signature,
-            }))
+            Arc::new(SignedAggregateHeader { message, signature })
         };
-        let message_id = MessageId::new(&slot.as_u64().to_le_bytes());
+        let id_of = |header: &AggregateHeader<PqSpec>| AggregateId {
+            slot,
+            aggregator_index: header.aggregator_index,
+            header_root: header.tree_hash_root(),
+        };
+        // Checks the header, and returns what the service is told about it.
+        let check_header =
+            |service_rx: &mut AggregateDisseminationReceivers<PqSpec>,
+             signed_header: Arc<SignedAggregateHeader<PqSpec>>| {
+                let id = id_of(&signed_header.message);
+                processor
+                    .clone()
+                    .process_pq_aggregate_header(id, peer, signed_header);
+                let Some(AggregateDisseminationMessage::HeaderVerified {
+                    id: reported_id,
+                    peer_id,
+                    result,
+                }) = service_rx.next_message(fork_digest)
+                else {
+                    panic!("the service should be told about the header");
+                };
+                assert_eq!(reported_id, id);
+                assert_eq!(peer_id, peer);
+                result
+            };
         let seen = harness.chain.slot_clock.now_duration().unwrap();
         let mut missing_block = Some(block);
         if slot < Slot::new(3) {
@@ -1863,17 +1913,35 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
                 .unwrap();
         }
         if slot == Slot::new(1) {
-            let mut corrupt = aggregate.clone();
-            corrupt.proof[0] ^= 1;
-            let bad_id = MessageId::new(b"bad-pq-proof");
-            processor.clone().process_gossip_aggregate(
-                bad_id.clone(),
-                peer,
-                sign(corrupt),
-                ReprocessAllowance::BlockAndPayload,
-                seen,
-                None,
+            // A header that is not signed at the leaf of its slot is invalid.
+            assert_eq!(
+                check_header(&mut service_rx, sign(header.clone(), leaf + 1)).unwrap_err(),
+                HeaderRejection::Invalid
             );
+
+            // A header that commits to a proof that doesn't verify passes: the proof is not
+            // known yet. The aggregate is invalid once the proof is complete.
+            let mut corrupt_proof = proof.clone();
+            corrupt_proof[0] ^= 1;
+            let mut corrupt = header.clone();
+            corrupt.proof_chunks_root =
+                compute_proof_chunks_root::<PqSpec>(&corrupt_proof).unwrap();
+            let corrupt_id = id_of(&corrupt);
+            let corrupt_header = check_header(&mut service_rx, sign(corrupt, leaf)).unwrap();
+            processor.clone().process_reassembled_pq_aggregate(
+                corrupt_header,
+                chunks_of(&corrupt_proof),
+                peer,
+                seen,
+                Instant::now(),
+            );
+            assert!(matches!(
+                service_rx.next_message(fork_digest),
+                Some(AggregateDisseminationMessage::AggregateVerified {
+                    id,
+                    outcome: AggregateOutcome::Invalid,
+                }) if id == corrupt_id
+            ));
             assert!(
                 harness
                     .chain
@@ -1881,42 +1949,20 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
                     .pq_attestation_candidates(slot)
                     .is_empty()
             );
-            assert!(
-                std::iter::from_fn(|| network_rx.try_recv().ok()).any(|event| {
-                    matches!(event, NetworkMessage::ValidationResult {
-                    message_id,
-                    validation_result: MessageAcceptance::Reject,
-                    ..
-                } if message_id == bad_id)
-                })
-            );
+            // The peer is not penalized: its chunks were the ones the aggregator committed to.
+            assert!(network_rx.try_recv().is_err());
         }
 
-        let signed = sign(aggregate.clone());
-        if slot == Slot::new(2) {
-            processor.clone().process_gossip_aggregate_batch(
-                vec![GossipAggregatePackage {
-                    on_discard: None,
-                    message_id: message_id.clone(),
-                    peer_id: peer,
-                    aggregate: signed,
-                    beacon_block_root: block_root,
-                    seen_timestamp: seen,
-                    received_at: None,
-                    on_sync_drop: None,
-                }],
-                ReprocessAllowance::BlockAndPayload,
-            );
-        } else {
-            processor.clone().process_gossip_aggregate(
-                message_id.clone(),
-                peer,
-                signed,
-                ReprocessAllowance::BlockAndPayload,
-                seen,
-                None,
-            );
-        }
+        let id = id_of(&header);
+        let verified_header = check_header(&mut service_rx, sign(header.clone(), leaf)).unwrap();
+        assert_eq!(verified_header.id(), id);
+        processor.clone().process_reassembled_pq_aggregate(
+            verified_header,
+            chunks_of(&proof),
+            peer,
+            seen,
+            Instant::now(),
+        );
         if let Some(block) = missing_block {
             assert!(
                 harness
@@ -1926,6 +1972,7 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
                     .iter()
                     .all(|candidate| candidate.attestation.data.slot != slot)
             );
+            assert!(service_rx.next_message(fork_digest).is_none());
             let Work::Reprocess(ReprocessQueueMessage::UnknownBlockAggregate(queued)) =
                 work_rx.try_recv().unwrap().work
             else {
@@ -1939,24 +1986,24 @@ async fn verified_pq_gossip_aggregates_reach_proposal_pool() {
             (queued.process_fn)();
         }
 
+        assert!(matches!(
+            service_rx.next_message(fork_digest),
+            Some(AggregateDisseminationMessage::AggregateVerified {
+                id: valid_id,
+                outcome: AggregateOutcome::Valid,
+            }) if valid_id == id
+        ));
         let candidates = harness.chain.op_pool.pq_attestation_candidates(slot);
         let candidate = candidates
             .iter()
             .find(|candidate| candidate.attestation.data.slot == slot)
-            .expect("verified PQ gossip should be a proposal candidate");
+            .expect("a verified PQ aggregate should be a proposal candidate");
         assert_eq!(candidate.statement, statement);
-        assert_eq!(candidate.attestation, aggregate.aggregate);
-        assert_eq!(candidate.proof, aggregate.proof);
+        assert_eq!(candidate.attestation, header.aggregate);
+        assert_eq!(candidate.proof, proof);
         assert_eq!(candidate.attesting_indices, vec![validator as u64]);
-        assert!(
-            std::iter::from_fn(|| network_rx.try_recv().ok()).any(|event| {
-                matches!(event, NetworkMessage::ValidationResult {
-                message_id: accepted_id,
-                validation_result: MessageAcceptance::Accept,
-                ..
-            } if accepted_id == message_id)
-            })
-        );
+        // Nothing is propagated on gossipsub, and no peer is penalized.
+        assert!(network_rx.try_recv().is_err());
     }
 }
 

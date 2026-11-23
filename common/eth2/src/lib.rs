@@ -4344,6 +4344,32 @@ impl BeaconNodeHttpClient {
         Ok(())
     }
 
+    /// `POST v2/validator/aggregate_and_proofs` for PQ aggregates: each is the header its
+    /// aggregator signed along with the proof, which the beacon node disseminates in chunks.
+    pub async fn post_validator_pq_aggregates<E: EthSpec>(
+        &self,
+        aggregates: &[types::SignedPqAggregate<E>],
+        measurement: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut path = self.eth_path(V2)?;
+
+        path.path_segments_mut()
+            .map_err(|()| Error::InvalidUrl(self.server.clone()))?
+            .push("validator")
+            .push("aggregate_and_proofs");
+
+        self.post_with_measurement(
+            path,
+            &aggregates,
+            Some(self.timeouts.attestation),
+            Some(ForkName::Pq),
+            measurement,
+        )
+        .await?;
+
+        Ok(())
+    }
+
     /// `POST validator/beacon_committee_subscriptions`
     pub async fn post_validator_beacon_committee_subscriptions(
         &self,

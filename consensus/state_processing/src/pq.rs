@@ -115,8 +115,35 @@ pub fn is_valid_vrf_proof(proof: &VrfProof, slot: Slot, root: Hash256) -> bool {
     })
 }
 
+/// Returns the aggregation committees of the committees of `slot`, in committee order.
+///
 /// Aggregation committees are computed at epoch processing and stored in the
 /// window for the previous, current and lookahead epochs.
+pub fn aggregation_committees<E: EthSpec>(
+    state: &BeaconState<E>,
+    slot: Slot,
+) -> Result<&AggregationCommittees, BeaconStateError> {
+    let window_start = state
+        .current_epoch()
+        .saturating_sub(1u64)
+        .start_slot(E::slots_per_epoch());
+    // The genesis window always starts with the empty previous-epoch entries.
+    let genesis_padding = if state.current_epoch() == Epoch::new(0) {
+        E::slots_per_epoch()
+    } else {
+        0
+    };
+    let position = slot
+        .safe_sub(window_start.as_u64())?
+        .as_u64()
+        .safe_add(genesis_padding)?;
+    state
+        .as_pq()?
+        .aggregation_committee_window
+        .get(position as usize)
+        .ok_or(BeaconStateError::SlotOutOfBounds)
+}
+
 pub fn is_aggregator<E: EthSpec>(
     state: &BeaconState<E>,
     slot: Slot,
@@ -132,28 +159,22 @@ pub fn aggregator_position<E: EthSpec>(
     committee_index: u64,
     validator_index: u64,
 ) -> Result<Option<u64>, BeaconStateError> {
-    let window_start = state
-        .current_epoch()
-        .saturating_sub(1u64)
-        .start_slot(E::slots_per_epoch());
-    // The genesis window always starts with the empty previous-epoch entries.
-    let genesis_padding = if state.current_epoch() == Epoch::new(0) {
-        E::slots_per_epoch()
-    } else {
-        0
-    };
-    let position = slot
-        .safe_sub(window_start.as_u64())?
-        .as_u64()
-        .safe_add(genesis_padding)?;
-    Ok(state
-        .as_pq()?
-        .aggregation_committee_window
-        .get(position as usize)
-        .ok_or(BeaconStateError::SlotOutOfBounds)?
+    Ok(aggregation_committees(state, slot)?
         .get(committee_index as usize)
         .and_then(|committee| committee.iter().position(|index| *index == validator_index))
         .map(|position| position as u64))
+}
+
+/// Returns the validators that are in the aggregation committee of one of the committees of
+/// `slot`.
+pub fn aggregators_at_slot<E: EthSpec>(
+    state: &BeaconState<E>,
+    slot: Slot,
+) -> Result<std::collections::HashSet<u64>, BeaconStateError> {
+    Ok(aggregation_committees(state, slot)?
+        .iter()
+        .flat_map(|committee| committee.iter().copied())
+        .collect())
 }
 
 /// Attesters in each selected committee's shuffle order, with committees in increasing order.

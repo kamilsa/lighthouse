@@ -460,6 +460,11 @@ pub enum Work<E: EthSpec> {
     },
     GossipDataColumnSidecar(AsyncFn),
     GossipPartialDataColumnSidecar(AsyncFn),
+    /// Checks the header of a PQ aggregate, which arrived with a chunk of its proof. The chunks
+    /// of the aggregate are only verified and forwarded once its header passed.
+    GossipAggregateHeader(BlockingFn),
+    /// Checks and imports a PQ aggregate whose proof was reassembled from its chunks.
+    ReassembledAggregate(BlockingFn),
     DelayedImportBlock {
         beacon_block_slot: Slot,
         beacon_block_root: Hash256,
@@ -548,6 +553,8 @@ pub enum WorkType {
     GossipBlock,
     GossipDataColumnSidecar,
     GossipPartialDataColumnSidecar,
+    GossipAggregateHeader,
+    ReassembledAggregate,
     DelayedImportBlock,
     DelayedImportEnvelope,
     GossipVoluntaryExit,
@@ -606,6 +613,8 @@ impl<E: EthSpec> Work<E> {
             Work::GossipBlock { .. } => WorkType::GossipBlock,
             Work::GossipDataColumnSidecar(_) => WorkType::GossipDataColumnSidecar,
             Work::GossipPartialDataColumnSidecar(_) => WorkType::GossipPartialDataColumnSidecar,
+            Work::GossipAggregateHeader(_) => WorkType::GossipAggregateHeader,
+            Work::ReassembledAggregate(_) => WorkType::ReassembledAggregate,
             Work::DelayedImportBlock { .. } => WorkType::DelayedImportBlock,
             Work::DelayedImportEnvelope { .. } => WorkType::DelayedImportEnvelope,
             Work::GossipVoluntaryExit(_) => WorkType::GossipVoluntaryExit,
@@ -999,6 +1008,13 @@ impl<E: EthSpec> BeaconProcessor<E> {
                         // Check the priority 0 API requests after blocks and blobs, but before attestations.
                         } else if let Some(item) = work_queues.api_request_p0_queue.pop() {
                             Some(item)
+                        // The headers of PQ aggregates go before the aggregates: the chunks of
+                        // an aggregate are held back until its header is checked, so a header
+                        // that waits delays the dissemination of its aggregate.
+                        } else if let Some(item) = work_queues.gossip_aggregate_header_queue.pop() {
+                            Some(item)
+                        } else if let Some(item) = work_queues.reassembled_aggregate_queue.pop() {
+                            Some(item)
                         // Check the aggregates, *then* the unaggregates since we assume that
                         // aggregates are more valuable to local validators and effectively give us
                         // more information with less signature verification time.
@@ -1390,6 +1406,12 @@ impl<E: EthSpec> BeaconProcessor<E> {
                             Work::GossipPartialDataColumnSidecar { .. } => work_queues
                                 .gossip_partial_data_column_queue
                                 .push(work, work_id),
+                            Work::GossipAggregateHeader { .. } => work_queues
+                                .gossip_aggregate_header_queue
+                                .push(work, work_id),
+                            Work::ReassembledAggregate { .. } => {
+                                work_queues.reassembled_aggregate_queue.push(work, work_id)
+                            }
                             Work::DelayedImportBlock { .. } => {
                                 work_queues.delayed_block_queue.push(work, work_id)
                             }
@@ -1547,6 +1569,12 @@ impl<E: EthSpec> BeaconProcessor<E> {
                         }
                         WorkType::GossipPartialDataColumnSidecar => {
                             work_queues.gossip_partial_data_column_queue.len()
+                        }
+                        WorkType::GossipAggregateHeader => {
+                            work_queues.gossip_aggregate_header_queue.len()
+                        }
+                        WorkType::ReassembledAggregate => {
+                            work_queues.reassembled_aggregate_queue.len()
                         }
                         WorkType::DelayedImportBlock => work_queues.delayed_block_queue.len(),
                         WorkType::DelayedImportEnvelope => work_queues.delayed_envelope_queue.len(),
@@ -1788,7 +1816,9 @@ impl<E: EthSpec> BeaconProcessor<E> {
             | Work::GossipExecutionProof(work) => task_spawner.spawn_async(async move {
                 work.await;
             }),
-            Work::BlobsByRangeRequest(process_fn)
+            Work::GossipAggregateHeader(process_fn)
+            | Work::ReassembledAggregate(process_fn)
+            | Work::BlobsByRangeRequest(process_fn)
             | Work::BlobsByRootsRequest(process_fn)
             | Work::DataColumnsByRootsRequest(process_fn)
             | Work::DataColumnsByRangeRequest(process_fn) => {

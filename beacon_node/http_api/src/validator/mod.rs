@@ -3,8 +3,9 @@ use crate::produce_block::{
 };
 use crate::task_spawner::{Priority, TaskSpawner};
 use crate::utils::{
-    AnyVersionFilter, ChainFilter, EthV1Filter, NetworkTxFilter, NotWhileSyncingFilter,
-    ResponseFilter, TaskSpawnerFilter, ValidatorSubscriptionTxFilter, publish_network_message,
+    AggregateDisseminationFilter, AnyVersionFilter, ChainFilter, EthV1Filter, NetworkTxFilter,
+    NotWhileSyncingFilter, ResponseFilter, TaskSpawnerFilter, ValidatorSubscriptionTxFilter,
+    publish_network_message,
 };
 use crate::version::{V1, V2, V3, add_ssz_content_type_header, unsupported_version_rejection};
 use crate::{StateId, attester_duties, metrics, proposer_duties, ptc_duties, sync_committees};
@@ -17,14 +18,16 @@ use bytes::Bytes;
 use context_deserialize::ContextDeserialize;
 use eth2::types::{
     Accept, BeaconCommitteeSubscription, BuilderConfig, BuilderPreferenceEntry, EndpointVersion,
-    Failure, GenericResponse, MAX_SUBMITTED_BUILDER_PREFERENCES, StandardLivenessResponseData,
-    StateId as CoreStateId, ValidatorAggregateAttestationQuery, ValidatorAttestationDataQuery,
-    ValidatorBlocksQuery, ValidatorBlocksV4Query, ValidatorIndexData,
-    ValidatorPayloadAttestationDataQuery, ValidatorStatus,
+    Failure, GenericResponse, MAX_SUBMITTED_BUILDER_PREFERENCES, SignedPqAggregate,
+    StandardLivenessResponseData, StateId as CoreStateId, ValidatorAggregateAttestationQuery,
+    ValidatorAttestationDataQuery, ValidatorBlocksQuery, ValidatorBlocksV4Query,
+    ValidatorIndexData, ValidatorPayloadAttestationDataQuery, ValidatorStatus,
 };
 use eth2::{CONSENSUS_VERSION_HEADER, CONTENT_TYPE_HEADER, SSZ_CONTENT_TYPE_HEADER};
 use lighthouse_network::PubsubMessage;
-use network::{NetworkMessage, ValidatorSubscriptionMessage};
+use network::{
+    AggregateDisseminationSenders, NetworkMessage, NewAggregate, ValidatorSubscriptionMessage,
+};
 use reqwest::StatusCode;
 use slot_clock::SlotClock;
 use ssz::{Decode, Encode};
@@ -33,7 +36,7 @@ use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 use types::{
-    Epoch, EthSpec, ForkName, ProposerPreparationData, SignedAggregateAndProof,
+    Epoch, EthSpec, ForkName, ProofChunk, ProposerPreparationData, SignedAggregateAndProof,
     SignedContributionAndProof, SignedInclusionList, SignedProposerPreferences,
     SignedProposerPreferencesGloas, SignedProposerPreferencesPq, SignedValidatorRegistrationData,
     Slot, SyncContributionData, ValidatorSubscription,
@@ -1269,6 +1272,7 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
     any_version: AnyVersionFilter,
     chain_filter: ChainFilter<T>,
     network_tx_filter: NetworkTxFilter<T>,
+    aggregate_dissemination_filter: AggregateDisseminationFilter<T>,
     not_while_syncing_filter: NotWhileSyncingFilter,
     task_spawner_filter: TaskSpawnerFilter<T>,
 ) -> ResponseFilter {
@@ -1282,6 +1286,7 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
         .and(warp_utils::json::json())
         .and(warp::header::optional::<ForkName>(CONSENSUS_VERSION_HEADER))
         .and(network_tx_filter.clone())
+        .and(aggregate_dissemination_filter.clone())
         .and(warp::header::headers_cloned())
         .then(
             // V1 and V2 are identical except V2 has a consensus version header in the request.
@@ -1296,6 +1301,7 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
              aggregates_json: serde_json::Value,
              consensus_version: Option<ForkName>,
              network_tx: UnboundedSender<NetworkMessage<T::EthSpec>>,
+             aggregate_dissemination: AggregateDisseminationSenders<T::EthSpec>,
              measurement_headers: warp::http::HeaderMap| {
                 task_spawner.blocking_json_task(Priority::P0, move || {
                     not_synced_filter?;
@@ -1311,6 +1317,23 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                                 )
                             })?,
                     };
+                    // PQ aggregates are not broadcast on gossipsub: the aggregator signs a
+                    // header that commits to the chunks of the proof, and the proof is
+                    // disseminated in chunks.
+                    if fork_name == ForkName::Pq {
+                        let aggregates: Vec<SignedPqAggregate<T::EthSpec>> =
+                            serde_json::from_value(aggregates_json).map_err(|e| {
+                                warp_utils::reject::custom_bad_request(format!(
+                                    "invalid PQ aggregates: {e:?}"
+                                ))
+                            })?;
+                        return publish_pq_aggregates(
+                            &chain,
+                            &aggregate_dissemination,
+                            aggregates,
+                            &measurement_headers,
+                        );
+                    }
                     let aggregates = Vec::<SignedAggregateAndProof<T::EthSpec>>::context_deserialize(
                         &aggregates_json,
                         fork_name,
@@ -1431,6 +1454,138 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
                 })
             },
         ).boxed()
+}
+
+/// Checks the PQ aggregates of local aggregators, hands them to the aggregate dissemination
+/// service, which disseminates their proofs in chunks, and imports them.
+fn publish_pq_aggregates<T: BeaconChainTypes>(
+    chain: &BeaconChain<T>,
+    aggregate_dissemination: &AggregateDisseminationSenders<T::EthSpec>,
+    aggregates: Vec<SignedPqAggregate<T::EthSpec>>,
+    measurement_headers: &warp::http::HeaderMap,
+) -> Result<(), Rejection> {
+    let seen_timestamp = chain.slot_clock.now_duration().unwrap_or_default();
+    if let Some(header) = measurement_headers
+        .get(pq_measurement::handoff::HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        pq_measurement::handoff::import(header, |entry| {
+            !entry.is_proposal()
+                && aggregates.iter().any(|item| {
+                    let message = &item.signed_aggregate_header.message;
+                    Some(message.aggregate.data.slot.as_u64()) == entry.slot()
+                        && message.aggregate.committee_index() == entry.committee()
+                        && Some(message.aggregator_index) == entry.validator_index
+                })
+        });
+    }
+    let mut failures = Vec::new();
+
+    for (index, aggregate) in aggregates.into_iter().enumerate() {
+        let SignedPqAggregate {
+            signed_aggregate_header,
+            proof,
+        } = aggregate;
+        let log_failure = |stage: &str, error: &dyn std::fmt::Debug| {
+            error!(
+                ?error,
+                stage,
+                request_index = index,
+                aggregator_index = signed_aggregate_header.message.aggregator_index,
+                attestation_index = signed_aggregate_header.message.aggregate.committee_index(),
+                attestation_slot = %signed_aggregate_header.message.aggregate.data.slot,
+                "Failure processing PQ aggregate"
+            );
+        };
+
+        // The checks a node makes when it receives the header, then the ones it makes once it
+        // holds the proof, as for an aggregate of a peer.
+        let header = match chain.verify_pq_aggregate_header(&signed_aggregate_header) {
+            Ok(header) => Arc::new(header),
+            Err(e) => {
+                log_failure("header", &e);
+                failures.push(Failure::new(index, format!("Verification: {e:?}")));
+                continue;
+            }
+        };
+        let verified_aggregate = match chain.verify_pq_aggregate(&header, &proof) {
+            Ok(verified_aggregate) => verified_aggregate,
+            // We know an aggregate that covers this one, or another one of this aggregator, as
+            // when the validator client published to another beacon node first. Nodes ignore
+            // such aggregates, so there is nothing to disseminate.
+            Err(AttestationError::AttestationSupersetKnown(_)) => {
+                let message = &signed_aggregate_header.message;
+                if pq_measurement::global().is_some()
+                    && let Some(committee) = message.aggregate.committee_index()
+                {
+                    pq_measurement::duty::committee_suppressed(
+                        message.aggregate.data.slot.as_u64(),
+                        committee,
+                        message.aggregator_index,
+                    );
+                }
+                continue;
+            }
+            Err(AttestationError::AggregatorAlreadyKnown(_)) => continue,
+            Err(e) => {
+                log_failure("aggregate", &e);
+                failures.push(Failure::new(index, format!("Verification: {e:?}")));
+                continue;
+            }
+        };
+
+        // Disseminate the chunks of the proof, and the header along with them.
+        match ProofChunk::build_proof_chunks::<T::EthSpec>(&proof) {
+            Ok((chunks, _)) => {
+                let new_aggregate = NewAggregate {
+                    header: header.clone(),
+                    chunks: chunks.into_iter().map(Arc::new).collect(),
+                };
+                if let Err(e) = aggregate_dissemination.publish(new_aggregate) {
+                    log_failure("publish", &e);
+                    failures.push(Failure::new(index, format!("Publish: {e:?}")));
+                }
+            }
+            Err(e) => {
+                log_failure("chunks", &e);
+                failures.push(Failure::new(index, format!("Publish: {e:?}")));
+            }
+        }
+
+        // Notify the validator monitor.
+        chain
+            .validator_monitor
+            .read()
+            .register_api_aggregated_attestation(
+                seen_timestamp,
+                verified_aggregate.aggregate(),
+                verified_aggregate.indexed_attestation(),
+                &chain.slot_clock,
+                &chain.spec,
+            );
+
+        if let Err(e) = chain.apply_attestation_to_fork_choice(&verified_aggregate) {
+            log_failure("fork choice", &e);
+            failures.push(Failure::new(index, format!("Fork choice: {e:?}")));
+        }
+        if let Err(e) = chain.add_to_block_inclusion_pool(verified_aggregate) {
+            warn!(
+                error = ?e,
+                request_index = index,
+                "Could not add verified PQ aggregate to the inclusion pool"
+            );
+            failures.push(Failure::new(index, format!("Op pool: {e:?}")));
+        }
+    }
+
+    if !failures.is_empty() {
+        Err(warp_utils::reject::indexed_bad_request(
+            "error processing PQ aggregates".to_string(),
+            failures,
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 // GET validator/duties/proposer/{epoch}
