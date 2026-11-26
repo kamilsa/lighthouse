@@ -11,7 +11,9 @@ pub(crate) mod measurement;
 pub(crate) mod prover_scheduler;
 pub(crate) mod signature_pool;
 
-/// Logs an event in the dissemination of a PQ aggregate, under the target `pq_aggregate_event`.
+/// Logs an event in the dissemination of a PQ aggregate, under the target
+/// `beacon_chain::pq_aggregate_event`. Its first segment has to be a workspace crate, as the
+/// logging layer drops the events of other targets.
 ///
 /// The events of every node of a network can be joined on `slot` and `aggregator_index`, which
 /// identify an aggregate whatever transport it was disseminated with, to compare transports:
@@ -36,7 +38,7 @@ pub fn log_pq_aggregate_event(
         .map(|duration| duration.as_micros() as u64)
         .unwrap_or_default();
     tracing::info!(
-        target: "pq_aggregate_event",
+        target: "beacon_chain::pq_aggregate_event",
         event,
         slot = slot.as_u64(),
         aggregator_index,
