@@ -1341,7 +1341,35 @@ pub fn post_validator_aggregate_and_proofs<T: BeaconChainTypes>(
 
                     // Publish aggregate attestations to the libp2p network
                     if !messages.is_empty() {
+                        let published_pq = messages
+                            .iter()
+                            .filter_map(|message| match message {
+                                PubsubMessage::AggregateAndProofAttestation(aggregate) => {
+                                    match aggregate.as_ref() {
+                                        SignedAggregateAndProof::Pq(aggregate) => Some((
+                                            aggregate.message.aggregate.data.slot,
+                                            aggregate.message.aggregator_index,
+                                            aggregate.message.aggregate.committee_index(),
+                                            aggregate.message.proof.len(),
+                                        )),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
                         publish_network_message(&network_tx, NetworkMessage::Publish { messages })?;
+                        for (slot, aggregator_index, committee_index, proof_len) in published_pq {
+                            beacon_chain::log_pq_aggregate_event(
+                                "published",
+                                slot,
+                                aggregator_index,
+                                committee_index,
+                                None,
+                                Some(proof_len),
+                                None,
+                            );
+                        }
                     }
 
                     // Import aggregate attestations

@@ -727,6 +727,21 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         seen_timestamp: Duration,
         received_at: Option<Instant>,
     ) {
+        let (aggregate, outcome) = match &result {
+            Ok(verified) => (&verified.signed_aggregate, "valid"),
+            Err(rejected) => (&rejected.signed_aggregate, rejected.error.as_ref()),
+        };
+        if let SignedAggregateAndProof::Pq(aggregate) = aggregate.as_ref() {
+            beacon_chain::log_pq_aggregate_event(
+                "verified",
+                aggregate.message.aggregate.data.slot,
+                aggregate.message.aggregator_index,
+                aggregate.message.aggregate.committee_index(),
+                None,
+                None,
+                Some(outcome),
+            );
+        }
         match result {
             Ok(verified_aggregate) => {
                 let aggregate = &verified_aggregate.signed_aggregate;

@@ -1464,6 +1464,15 @@ impl<T: BeaconChainTypes> NetworkService<T> {
                 let aggregate = aggregate_and_proof.message().aggregate();
                 let slot = aggregate.data().slot;
                 if let types::AttestationRef::Pq(bits) = aggregate {
+                    beacon_chain::log_pq_aggregate_event(
+                        "received",
+                        slot,
+                        aggregate_and_proof.message().aggregator_index(),
+                        aggregate.committee_index(),
+                        Some(&peer_id.to_string()),
+                        Some(decoded_bytes),
+                        None,
+                    );
                     self.beacon_chain.record_pq_gossip_receive(
                         PqGossipKind::Aggregate,
                         || message_id.to_string(),
