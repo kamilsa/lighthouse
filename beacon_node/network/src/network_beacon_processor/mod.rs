@@ -285,6 +285,17 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
     ) -> Result<(), Error<T::EthSpec>> {
         let received_at = Instant::now();
         if let AttestationRef::Pq(attestation) = header.attestation() {
+            beacon_chain::log_pq_aggregate_event(
+                "received",
+                attestation.data.slot,
+                header.id().aggregator_index,
+                attestation.committee_index(),
+                Some(&peer_id.to_string()),
+                Some(chunks.iter().fold(0usize, |bytes, chunk| {
+                    bytes.saturating_add(chunk.chunk.len())
+                })),
+                None,
+            );
             let wall = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default();

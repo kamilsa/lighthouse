@@ -1541,9 +1541,20 @@ fn publish_pq_aggregates<T: BeaconChainTypes>(
                     header: header.clone(),
                     chunks: chunks.into_iter().map(Arc::new).collect(),
                 };
-                if let Err(e) = aggregate_dissemination.publish(new_aggregate) {
-                    log_failure("publish", &e);
-                    failures.push(Failure::new(index, format!("Publish: {e:?}")));
+                match aggregate_dissemination.publish(new_aggregate) {
+                    Ok(()) => beacon_chain::log_pq_aggregate_event(
+                        "published",
+                        signed_aggregate_header.message.aggregate.data.slot,
+                        signed_aggregate_header.message.aggregator_index,
+                        signed_aggregate_header.message.aggregate.committee_index(),
+                        None,
+                        Some(proof.len()),
+                        None,
+                    ),
+                    Err(e) => {
+                        log_failure("publish", &e);
+                        failures.push(Failure::new(index, format!("Publish: {e:?}")));
+                    }
                 }
             }
             Err(e) => {

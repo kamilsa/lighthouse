@@ -1015,6 +1015,17 @@ impl<T: BeaconChainTypes> AggregateDisseminationService<T> {
                     count_received_chunk("ignored");
                     return false;
                 }
+                if aggregate.first_chunk_at.is_none() {
+                    beacon_chain::log_pq_aggregate_event(
+                        "first_piece",
+                        id.slot,
+                        id.aggregator_index,
+                        signed_header.message.aggregate.committee_index(),
+                        Some(&peer_id.to_string()),
+                        None,
+                        None,
+                    );
+                }
                 let aggregate_peer = aggregate.peers.entry(peer_id).or_default();
                 let _ = aggregate_peer.received_from.set(index, true);
                 aggregate.header = HeaderState::Verifying {

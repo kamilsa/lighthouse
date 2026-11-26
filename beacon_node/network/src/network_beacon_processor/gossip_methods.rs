@@ -978,6 +978,18 @@ impl<T: BeaconChainTypes> NetworkBeaconProcessor<T> {
         let beacon_block_root = header.attestation().data().beacon_block_root;
 
         let verified = self.chain.verify_pq_aggregate(&header, &proof);
+        beacon_chain::log_pq_aggregate_event(
+            "verified",
+            id.slot,
+            id.aggregator_index,
+            header.attestation().committee_index(),
+            None,
+            None,
+            Some(match &verified {
+                Ok(_) => "valid",
+                Err(error) => error.as_ref(),
+            }),
+        );
         let (completed, wall) = validation_stamp();
         self.chain.record_pq_gossip_validation(
             PqGossipKind::Aggregate,
