@@ -477,8 +477,6 @@ enum IdCheck {
     Track,
     /// The message is dropped.
     Ignore,
-    /// The message is dropped, and its sender penalized.
-    Reject,
 }
 
 impl<T: BeaconChainTypes> AggregateDisseminationService<T> {
@@ -813,6 +811,11 @@ impl<T: BeaconChainTypes> AggregateDisseminationService<T> {
     ///
     /// Its slot and aggregator let us drop messages about aggregates that no eligible aggregator
     /// can have signed, before we hold a header. The header root can't be checked yet.
+    ///
+    /// The sender of an aggregate of an aggregator that is not eligible is not penalized, unlike
+    /// the EIP's _[REJECT]_: the aggregation committees of an epoch depend on the RANDAO mix of
+    /// two epochs before, so peers on another fork can see other aggregators, and announce their
+    /// aggregates honestly. Penalizing them split a devnet whose forks crossed epoch boundaries.
     fn check_aggregate_id(&self, id: &AggregateId) -> IdCheck {
         // Not from a future slot, and the tracking window has not ended.
         if !self.is_tracked_slot(id.slot) {
@@ -827,7 +830,14 @@ impl<T: BeaconChainTypes> AggregateDisseminationService<T> {
         // The aggregator is in the aggregation committee of one of the committees of the slot.
         match chain.pq_aggregators_at_slot(id.slot) {
             Ok(aggregators) if aggregators.contains(&id.aggregator_index) => {}
-            Ok(_) => return IdCheck::Reject,
+            Ok(_) => {
+                debug!(
+                    slot = %id.slot,
+                    aggregator_index = id.aggregator_index,
+                    "Ignoring aggregate of an aggregator not eligible at its slot"
+                );
+                return IdCheck::Ignore;
+            }
             Err(error) => {
                 // The head state doesn't cover the slot, as when we are syncing.
                 debug!(?error, slot = %id.slot, "Unable to tell the aggregators of slot");
@@ -859,18 +869,6 @@ impl<T: BeaconChainTypes> AggregateDisseminationService<T> {
                     if piece.is_some() {
                         count_received_chunk("untracked");
                     }
-                    return Ok(());
-                }
-                IdCheck::Reject => {
-                    if piece.is_some() {
-                        count_received_chunk("untracked");
-                    }
-                    self.penalize_peer(
-                        peer_id,
-                        None,
-                        PeerAction::LowToleranceError,
-                        "waggle_ineligible_aggregator",
-                    );
                     return Ok(());
                 }
             }
@@ -3861,20 +3859,18 @@ mod tests {
         assert!(rig.tracks(&test));
         assert!(rig.reports().is_empty());
 
-        // No eligible aggregator can have signed the header of this one, so its sender is
-        // penalized before we hold a header.
+        // No eligible aggregator can have signed the header of this one, as far as we can
+        // tell, so it is not tracked. Its sender is not penalized: on another fork, its
+        // aggregator can be eligible.
         let ineligible = test_aggregate(rig.no_aggregator, &[0], 0);
         assert_eq!(
             rig.service.check_aggregate_id(&ineligible.id),
-            IdCheck::Reject
+            IdCheck::Ignore
         );
         rig.receive(&ineligible, peer_id, None, Some(ineligible.piece(3, true)));
         assert!(!rig.tracks(&ineligible));
         assert!(rig.work().is_empty());
-        assert_eq!(
-            rig.reports(),
-            vec![(peer_id, "waggle_ineligible_aggregator")]
-        );
+        assert!(rig.reports().is_empty());
 
         // Nor is one of a future slot tracked. It is dropped without penalty, whoever its
         // aggregator is.
